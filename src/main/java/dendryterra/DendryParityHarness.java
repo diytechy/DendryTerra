@@ -175,6 +175,10 @@ public final class DendryParityHarness {
             Files.createDirectories(outPath.getParent());
         }
 
+        // Per-cachepixels raw-bit capture, keyed by sample point, for the invariance assertion.
+        // Map: cachepixels -> (sampleKey -> rawbits). LinkedHashMap keeps deterministic order.
+        java.util.Map<Double, java.util.Map<String, Long>> bitsByCp = new java.util.LinkedHashMap<>();
+
         long rows = 0;
         try (BufferedWriter w = Files.newBufferedWriter(outPath, StandardCharsets.UTF_8)) {
             // Header. rawbits = Double.doubleToRawLongBits(value); value = human-readable decimal.
@@ -183,6 +187,8 @@ public final class DendryParityHarness {
 
             for (double cp : CACHEPIXELS_VALUES) {
                 DendrySampler sampler = buildSampler(cp);
+                java.util.Map<String, Long> bits = new java.util.LinkedHashMap<>();
+                bitsByCp.put(cp, bits);
 
                 // Grid sub-modes.
                 for (double y : Y_SUBMODES) {
@@ -190,6 +196,7 @@ public final class DendryParityHarness {
                         for (double z : coords) {
                             double v = sampler.getSample(WORLD_SEED, x, y, z);
                             writeRow(w, cp, "GRID", x, z, y, v);
+                            bits.put(sampleKey("GRID", x, z, y), Double.doubleToRawLongBits(v));
                             rows++;
                         }
                     }
@@ -200,6 +207,8 @@ public final class DendryParityHarness {
                 for (int level = 0; level <= 15; level++) {
                     double v = sampler.getSample(WORLD_SEED, nan, (double) level, nan);
                     writeRow(w, cp, "NANWIDTH", nan, nan, (double) level, v);
+                    bits.put(sampleKey("NANWIDTH", nan, nan, (double) level),
+                             Double.doubleToRawLongBits(v));
                     rows++;
                 }
             }
@@ -209,6 +218,86 @@ public final class DendryParityHarness {
         System.out.println("Rows: " + rows);
         System.out.println("cachepixels values: " + java.util.Arrays.toString(CACHEPIXELS_VALUES));
         System.out.println("PerspectiveMultiplier assumption: production cachepixels = 1.0 (UNCONFIRMED - Peter to verify)");
+
+        // ── WI-3.3 invariance assertion: 1.0 vs 2.0 (and any pair) must be BIT-IDENTICAL ──
+        boolean invarianceOk = assertInvariance(bitsByCp);
+        if (!invarianceOk) {
+            System.err.println("INVARIANCE FAILED: cachepixels values produced differing output. "
+                    + "See per-submode divergence report above.");
+            System.exit(2);
+        }
+        System.out.println("INVARIANCE OK: all cachepixels values are bit-identical per sample point.");
+    }
+
+    /** Stable key for a sample point across cachepixels runs (raw bits so NaN coords match). */
+    private static String sampleKey(String submode, double x, double z, double y) {
+        return submode + "|" + Double.doubleToRawLongBits(x) + "|"
+                + Double.doubleToRawLongBits(z) + "|" + Double.doubleToRawLongBits(y);
+    }
+
+    /**
+     * Assert that every cachepixels run produced bit-identical output at each sample point,
+     * using cachepixels=1.0 as the canonical reference. Reports per-submode diff counts and,
+     * for any divergence, the worst absolute error and a few exemplars — so a residual
+     * divergence (e.g. an irreducible far-cache quantisation seam) is reported precisely for
+     * an owner tolerance decision rather than silently accepted.
+     *
+     * @return true iff all runs are bit-identical to the 1.0 reference at every point.
+     */
+    private static boolean assertInvariance(java.util.Map<Double, java.util.Map<String, Long>> bitsByCp) {
+        Double ref = 1.0;
+        java.util.Map<String, Long> refBits = bitsByCp.get(ref);
+        if (refBits == null) {
+            System.err.println("No cachepixels=1.0 reference run; cannot assert invariance.");
+            return false;
+        }
+        boolean allOk = true;
+        for (java.util.Map.Entry<Double, java.util.Map<String, Long>> e : bitsByCp.entrySet()) {
+            double cp = e.getKey();
+            if (cp == ref) continue;
+            java.util.Map<String, Long> other = e.getValue();
+
+            // Per-submode tallies.
+            java.util.Map<String, long[]> perSub = new java.util.TreeMap<>(); // sub -> {diff,total}
+            java.util.Map<String, double[]> worst = new java.util.TreeMap<>(); // sub -> {maxAbs}
+            java.util.Map<String, String> exemplar = new java.util.TreeMap<>();
+
+            for (java.util.Map.Entry<String, Long> re : refBits.entrySet()) {
+                String key = re.getKey();
+                String sub = key.substring(0, key.indexOf('|'));
+                long rb = re.getValue();
+                Long ob = other.get(key);
+                perSub.computeIfAbsent(sub, k -> new long[2])[1]++;
+                worst.computeIfAbsent(sub, k -> new double[]{0.0});
+                if (ob == null || ob.longValue() != rb) {
+                    perSub.get(sub)[0]++;
+                    double rv = Double.longBitsToDouble(rb);
+                    double ov = (ob == null) ? Double.NaN : Double.longBitsToDouble(ob);
+                    if (!Double.isNaN(rv) && !Double.isNaN(ov)) {
+                        double ae = Math.abs(rv - ov);
+                        if (ae > worst.get(sub)[0]) {
+                            worst.get(sub)[0] = ae;
+                            exemplar.put(sub, String.format(
+                                "ref(1.0)=%s vs cp=%s -> %s (abs %.6g)", rv, cp, ov, ae));
+                        }
+                    } else if (!exemplar.containsKey(sub)) {
+                        exemplar.put(sub, String.format("ref(1.0)=%s vs cp=%s -> %s", rv, cp, ov));
+                    }
+                }
+            }
+
+            System.out.println("── Invariance report: cachepixels=" + cp + " vs 1.0 ──");
+            System.out.printf("   %-12s %10s %10s %16s%n", "submode", "diff", "total", "maxAbsErr");
+            for (java.util.Map.Entry<String, long[]> pe : perSub.entrySet()) {
+                String sub = pe.getKey();
+                long diff = pe.getValue()[0], total = pe.getValue()[1];
+                System.out.printf("   %-12s %10d %10d %16.6g%s%n",
+                        sub, diff, total, worst.get(sub)[0],
+                        diff > 0 ? ("   e.g. " + exemplar.get(sub)) : "");
+                if (diff > 0) allOk = false;
+            }
+        }
+        return allOk;
     }
 
     private static void writeRow(BufferedWriter w, double cp, String submode,

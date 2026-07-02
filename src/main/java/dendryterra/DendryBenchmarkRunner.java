@@ -279,6 +279,31 @@ public class DendryBenchmarkRunner {
         );
         cases.add(new TestCase("PIXEL_RIVER_FAR2", "far cache + normal compensation, cachepixels=1.0", pixelRiverFar2, "PIXEL_RIVER"));
 
+        // PIXEL_RIVER at cachepixels=2.0 — WI-3.3 invariance/memory profile.
+        // After the footprint decoupling this produces BIT-IDENTICAL output to the 1.0 case
+        // (same block/far geometry); cachepixels only scales the resident LRU budget (÷4),
+        // so this reports the memory/latency profile of the demoted knob. Compared to the
+        // 1.0 PIXEL_RIVER reference to expose any per-sample throughput delta.
+        DendrySampler pixelRiverCp2 = new DendrySampler(
+            n, epsilon, slope, gridsize,
+            DendryReturnType.PIXEL_RIVER, null, salt,
+            null, defaultBranches,
+            curvature,
+            true, false, parallelThreshold,
+            ConstellationScale, constellationShape,
+            tangentAngle,
+            2.0,        // cachepixels=2.0 (memory/latency knob only; output unchanged)
+            0.1, 0.01,
+            0,
+            null, 16.0,
+            null, 20.0,
+            0.7,
+            max, maxDist,
+            500,
+            15.0
+        );
+        cases.add(new TestCase("PIXEL_RIVER_CP2", "full block cache, cachepixels=2.0 (¼ LRU budget)", pixelRiverCp2, "PIXEL_RIVER"));
+
         return cases;
     }
 
