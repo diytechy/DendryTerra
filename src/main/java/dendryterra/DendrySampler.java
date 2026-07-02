@@ -6,7 +6,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -14,7 +13,6 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.stream.Stream;
 
 /**
  * Dendry noise sampler implementing hierarchical multi-resolution branching.
@@ -167,8 +165,7 @@ public class DendrySampler implements Sampler {
     private final double lowestSlopeCutoff; // Minimum slope cutoff for point rejection
 
     // Pixel cache parameters
-    private final double cachepixels;     // Pixel cache resolution (0 = disabled)
-    private final int pixelGridSize;      // Number of pixels per cell axis (gridsize / cachepixels)
+    private final double cachepixels;     // Block size in world units (BigChunk resolution)
 
     // River width parameters
     private final Sampler riverwidthSampler;    // Sampler for river width at a point
@@ -186,10 +183,7 @@ public class DendrySampler implements Sampler {
     private final double heightChangeMaxDist;     // Max world-unit distance for distance-to-change nibble
     private final double heightChangeMaxDistGrid; // heightChangeMaxDist / gridsize
 
-    // Cache configuration
-    private static final int MAX_PIXEL_CACHE_BYTES = 20 * 1024 * 1024; // 20 MB max for pixel cache
-
-    // PIXEL_RIVER caches (10 MB each, only allocated for PIXEL_RIVER/PIXEL_RIVER_CTRL)
+    // PIXEL_RIVER caches (10 MB each, only allocated for BigChunk return types)
     private final SegmentListCache segmentListCache;
     private final BigChunkCache bigChunkCache;
 
@@ -199,10 +193,6 @@ public class DendrySampler implements Sampler {
     private volatile long lastLogTime = 0;
     private static final long LOG_INTERVAL_MS = 5000; // Log every 5 seconds
 
-    // Pixel cache statistics (for debugging cache performance)
-    private final AtomicLong pixelCacheHits = new AtomicLong(0);
-    private final AtomicLong pixelCacheMisses = new AtomicLong(0);
-
     // Chunk build phase timing — always collected for BigChunk types, reported via getChunkBuildReport()
     private final AtomicLong chunkFarSegCollectNs  = new AtomicLong(0); // collectSegments in far phase
     private final AtomicLong chunkFarCacheFillNs   = new AtomicLong(0); // computeFarCache grid fill
@@ -210,117 +200,6 @@ public class DendrySampler implements Sampler {
     private final AtomicLong chunkMainRasterNs     = new AtomicLong(0); // prune+sort+sampleSegment
     private final AtomicLong chunksFarBuilt        = new AtomicLong(0);
     private final AtomicLong chunksMainBuilt       = new AtomicLong(0);
-
-    /**
-     * Pixel data for a single cached point along a segment.
-     * Stores position (as offset from cell origin), elevation, and resolution level.
-     */
-    private static class PixelData {
-        final int xOffset;     // X offset from cell origin (0 to pixelGridSize-1)
-        final int yOffset;     // Y offset from cell origin (0 to pixelGridSize-1)
-        final float elevation; // Elevation at this point
-        final byte level;      // Resolution level (0-5)
-        final byte pointType;  // -1 = segment line only, 0+ = PointType enum values (ORIGINAL, TRUNK, KNOT, LEAF)
-
-        PixelData(int xOffset, int yOffset, float elevation, byte level) {
-            this(xOffset, yOffset, elevation, level, (byte) 0);
-        }
-
-        PixelData(int xOffset, int yOffset, float elevation, byte level, byte pointType) {
-            this.xOffset = xOffset;
-            this.yOffset = yOffset;
-            this.elevation = elevation;
-            this.level = level;
-            this.pointType = pointType;
-        }
-    }
-
-    /**
-     * Cached pixel grid for a single level 1 cell.
-     * Stores a 2D array of pixel data indexed by pixel coordinates.
-     */
-    private static class CellPixelData {
-        final int cellX;
-        final int cellY;
-        final int gridSize;
-        final PixelData[][] pixels;  // [y][x] indexed
-        long lastAccessTime;
-        boolean populated;  // True if segments have been sampled into this cache
-
-        CellPixelData(int cellX, int cellY, int gridSize) {
-            this.cellX = cellX;
-            this.cellY = cellY;
-            this.gridSize = gridSize;
-            this.pixels = new PixelData[gridSize][gridSize];
-            this.lastAccessTime = System.nanoTime();
-            this.populated = false;
-        }
-
-        void setPixel(int px, int py, float elevation, byte level) {
-            setPixel(px, py, elevation, level, (byte) 0);
-        }
-
-        void setPixel(int px, int py, float elevation, byte level, byte pointType) {
-            if (px >= 0 && px < gridSize && py >= 0 && py < gridSize) {
-                PixelData existing = pixels[py][px];
-                if (existing == null) {
-                    // Empty pixel - set it
-                    pixels[py][px] = new PixelData(px, py, elevation, level, pointType);
-                } else if (pointType > existing.pointType) {
-                    // Higher priority point type (original > subdivision > segment)
-                    pixels[py][px] = new PixelData(px, py, elevation, level, pointType);
-                } else if (pointType == existing.pointType && level < existing.level) {
-                    // Same point type but lower (more significant) level
-                    pixels[py][px] = new PixelData(px, py, elevation, level, pointType);
-                }
-                // Otherwise, don't overwrite - existing data takes priority
-            }
-        }
-
-        /**
-         * Mark a point (original or subdivision) in the cache with a radius.
-         * This marks a circle of pixels around the point for debug visualization.
-         * @param px center pixel X
-         * @param py center pixel Y
-         * @param elevation elevation value
-         * @param level resolution level
-         * @param pointType PointType enum value (ORIGINAL=0, TRUNK=1, KNOT=2, LEAF=3)
-         * @param radius number of pixels around center to mark
-         */
-        void markPointWithRadius(int px, int py, float elevation, byte level, byte pointType, int radius) {
-            for (int dy = -radius; dy <= radius; dy++) {
-                for (int dx = -radius; dx <= radius; dx++) {
-                    if (dx * dx + dy * dy <= radius * radius) {  // Circle, not square
-                        setPixel(px + dx, py + dy, elevation, level, pointType);
-                    }
-                }
-            }
-        }
-
-        PixelData getPixel(int px, int py) {
-            if (px >= 0 && px < gridSize && py >= 0 && py < gridSize) {
-                lastAccessTime = System.nanoTime();
-                return pixels[py][px];
-            }
-            return null;
-        }
-
-        int getMemorySize() {
-            // Approximate memory: header + array refs + pixel objects
-            int pixelCount = 0;
-            for (int y = 0; y < gridSize; y++) {
-                for (int x = 0; x < gridSize; x++) {
-                    if (pixels[y][x] != null) pixelCount++;
-                }
-            }
-            // PixelData object overhead (~24 bytes) + fields (4+4+4+1 = 13 bytes)
-            return 64 + (gridSize * gridSize * 8) + (pixelCount * 40);
-        }
-    }
-
-    // LRU pixel cache (cell key -> pixel data)
-    private final Map<Long, CellPixelData> pixelCache;
-    private final Object pixelCacheLock = new Object();
 
     public DendrySampler(int resolution, double epsilon,
                          double slope, double gridsize,
@@ -374,17 +253,9 @@ public class DendrySampler implements Sampler {
         this.heightChangeMaxDist = heightChangeMaxDist;
         this.heightChangeMaxDistGrid = heightChangeMaxDist / gridsize;
 
-        // Calculate pixel grid size
-        if (cachepixels > 0) {
-            this.pixelGridSize = (int) Math.ceil(gridsize / cachepixels);
-        } else {
-            this.pixelGridSize = 0;
-        }
-
         // Bypass mode (resolution < 0): allocate nothing and skip unused-param warnings.
         // All getSample queries short-circuit to bypassReturnValue() without touching caches.
         if (resolution < 0) {
-            this.pixelCache = null;
             this.segmentListCache = null;
             this.bigChunkCache = null;
             if (debugTiming) {
@@ -392,14 +263,6 @@ public class DendrySampler implements Sampler {
                     bypassReturnValue(), returnType);
             }
             return;
-        }
-
-        // Initialize pixel cache only for return types that use cell-based pixel caching
-        if (cachepixels > 0 && (returnType == DendryReturnType.PIXEL_LEVEL
-                || returnType == DendryReturnType.PIXEL_ELEVATION)) {
-            this.pixelCache = new HashMap<>();
-        } else {
-            this.pixelCache = null;
         }
 
         // Initialize PIXEL_RIVER caches only when using BigChunk-based return types
@@ -415,11 +278,9 @@ public class DendrySampler implements Sampler {
         }
 
         if (debugTiming) {
-            LOGGER.info("DendrySampler initialized with: resolution={}, gridsize={}, useParallel={}, useSplines={}, parallelThreshold={}, cachepixels={}, pixelGridSize={}",
-                resolution, gridsize, useParallel, useSplines, parallelThreshold, cachepixels, pixelGridSize);
+            LOGGER.info("DendrySampler initialized with: resolution={}, gridsize={}, useParallel={}, useSplines={}, parallelThreshold={}, cachepixels={}",
+                resolution, gridsize, useParallel, useSplines, parallelThreshold, cachepixels);
         }
-
-        warnUnusedParams(returnType);
     }
 
     /**
@@ -430,68 +291,17 @@ public class DendrySampler implements Sampler {
      */
     private double bypassReturnValue() {
         switch (returnType) {
-            case DISTANCE:
-            case WEIGHTED:
             case PIXEL_RIVER:
             case PIXEL_RIVER_FAR:
             case PIXEL_RIVER_FAR2:
                 return maxDistGrid * gridsize;
-            case ELEVATION:
-            case PIXEL_ELEVATION:
             case PIXEL_RIVER_CTRL:
                 return max;
             case PIXEL_RIVER_FAR_NORM:
                 return Double.POSITIVE_INFINITY;
-            case PIXEL_RIVER_LEGACY:
-                return 2;
-            case PIXEL_LEVEL:
-            case PIXEL_DEBUG:
             default:
                 return -1;
         }
-    }
-
-    private void warnUnusedParams(DendryReturnType returnType) {
-        boolean usesBigChunk = (returnType == DendryReturnType.PIXEL_RIVER
-                || returnType == DendryReturnType.PIXEL_RIVER_CTRL
-                || returnType == DendryReturnType.PIXEL_RIVER_FAR
-                || returnType == DendryReturnType.PIXEL_RIVER_FAR2
-                || returnType == DendryReturnType.PIXEL_RIVER_FAR_NORM);
-        boolean usesPixelCache = (returnType == DendryReturnType.PIXEL_ELEVATION
-                || returnType == DendryReturnType.PIXEL_LEVEL
-                || returnType == DendryReturnType.PIXEL_DEBUG
-                || returnType == DendryReturnType.PIXEL_RIVER_LEGACY);
-        boolean usesRiverWidth = usesBigChunk || returnType == DendryReturnType.PIXEL_RIVER_LEGACY;
-
-        if (!usesBigChunk && !usesPixelCache && cachepixels > 0) {
-            LOGGER.warn("Parameter 'cachepixels' is set ({}) but not used by return type {}", cachepixels, returnType);
-        }
-        if (!usesRiverWidth) {
-            if (riverwidthSampler != null) {
-                LOGGER.warn("Parameter 'riverwidth' sampler is set but not used by return type {}", returnType);
-            }
-            if (defaultRiverwidth != 16.0) {
-                LOGGER.warn("Parameter 'default-riverwidth' is set ({}) but not used by return type {}", defaultRiverwidth, returnType);
-            }
-            if (borderwidthSampler != null) {
-                LOGGER.warn("Parameter 'borderwidth' sampler is set but not used by return type {}", returnType);
-            }
-            if (defaultBorderwidth != 20.0) {
-                LOGGER.warn("Parameter 'default-borderwidth' is set ({}) but not used by return type {}", defaultBorderwidth, returnType);
-            }
-        }
-        if (!usesBigChunk) {
-            if (max != 2.0) {
-                LOGGER.warn("Parameter 'max' is set ({}) but not used by return type {}", max, returnType);
-            }
-            if (Math.abs(maxDistGrid * gridsize - 150.0) > 0.01) {
-                LOGGER.warn("Parameter 'max-dist' is set ({}) but not used by return type {}", maxDistGrid * gridsize, returnType);
-            }
-        }
-    }
-
-    private static long packKey(int x, int y) {
-        return ((long) x << 32) | (y & 0xFFFFFFFFL);
     }
 
     @Override
@@ -510,23 +320,25 @@ public class DendrySampler implements Sampler {
         double normalizedX = x / gridsize;
         double normalizedZ = z / gridsize;
 
-        // Use bigchunk cache for PIXEL_RIVER and PIXEL_RIVER_CTRL return types
-        if (returnType == DendryReturnType.PIXEL_RIVER) {
-            result = evaluateWithBigChunkDistance(normalizedX, normalizedZ);
-        } else if (returnType == DendryReturnType.PIXEL_RIVER_CTRL) {
-            result = evaluateWithBigChunkElevation(normalizedX, normalizedZ);
-        } else if (returnType == DendryReturnType.PIXEL_RIVER_FAR) {
-            result = evaluateWithBigChunkFarDistance(normalizedX, normalizedZ);
-        } else if (returnType == DendryReturnType.PIXEL_RIVER_FAR2) {
-            result = evaluateWithBigChunkFarDistance2(normalizedX, normalizedZ);
-        } else if (returnType == DendryReturnType.PIXEL_RIVER_FAR_NORM) {
-            result = evaluateWithBigChunkFarDistNorm(normalizedX, normalizedZ);
-        }
-        // Use pixel cache for PIXEL_ELEVATION and PIXEL_LEVEL return types
-        else if (usesPixelCache()) {
-            result = evaluateWithPixelCache(seed, normalizedX, normalizedZ);
-        } else {
-            result = evaluate(seed, normalizedX, normalizedZ);
+        // All live return types resolve through the BigChunk cache.
+        switch (returnType) {
+            case PIXEL_RIVER:
+                result = evaluateWithBigChunkDistance(normalizedX, normalizedZ);
+                break;
+            case PIXEL_RIVER_CTRL:
+                result = evaluateWithBigChunkElevation(normalizedX, normalizedZ);
+                break;
+            case PIXEL_RIVER_FAR:
+                result = evaluateWithBigChunkFarDistance(normalizedX, normalizedZ);
+                break;
+            case PIXEL_RIVER_FAR2:
+                result = evaluateWithBigChunkFarDistance2(normalizedX, normalizedZ);
+                break;
+            case PIXEL_RIVER_FAR_NORM:
+                result = evaluateWithBigChunkFarDistNorm(normalizedX, normalizedZ);
+                break;
+            default:
+                throw new IllegalStateException("Unhandled DendryReturnType: " + returnType);
         }
 
         if (debugTiming) {
@@ -539,11 +351,8 @@ public class DendrySampler implements Sampler {
                 lastLogTime = now;
                 double avgNs = (double) totalTimeNs.get() / count;
                 double avgMs = avgNs / 1_000_000.0;
-                long hits = pixelCacheHits.get();
-                long misses = pixelCacheMisses.get();
-                double hitRate = (hits + misses) > 0 ? (100.0 * hits / (hits + misses)) : 0;
-                LOGGER.info("DendrySampler stats: {} samples, avg {:.4f} ms/sample ({:.0f} ns), pixel cache: {} hits, {} misses ({:.1f}% hit rate)",
-                    count, avgMs, avgNs, hits, misses, hitRate);
+                LOGGER.info("DendrySampler stats: {} samples, avg {:.4f} ms/sample ({:.0f} ns)",
+                    count, avgMs, avgNs);
             }
         }
 
@@ -586,16 +395,9 @@ public class DendrySampler implements Sampler {
         return getSample(seed, x, z);
     }
 
-    private double evaluate(long seed, double x, double y) {
-        Cell cell1 = getCell(x, y, 1);
-        SegmentList allSegments = generateAllSegments(cell1, x, y);
-        // Convert to List<Segment3D> for backward compatibility with computeResult
-        return computeResult(x, y, allSegments.toSegment3DList());
-    }
-
     /**
      * Generate all segments up to the configured resolution level.
-     * This is the core segment generation logic shared by evaluate() and computeAllSegmentsForCell().
+     * This is the core segment generation logic used by computeAllSegmentsForCell().
      *
      * @param cell1 The level 1 cell for the query
      * @param queryX Query X coordinate in normalized space (for higher resolution cell lookup)
@@ -643,12 +445,6 @@ public class DendrySampler implements Sampler {
             this.y = y;
             this.resolution = resolution;
         }
-    }
-
-    private Cell getCell(double x, double y, int resolution) {
-        int cellX = MathUtils.floor(x * resolution);
-        int cellY = MathUtils.floor(y * resolution);
-        return new Cell(cellX, cellY, resolution);
     }
 
     /**
@@ -2995,117 +2791,6 @@ public class DendrySampler implements Sampler {
 
 
 
-    private static class NearestSegmentResult {
-        final double distance;
-        final double weightedDistance;
-        final Point2D closestPoint2D;
-        final Point3D closestPoint;
-        final Segment3D segment;
-
-        NearestSegmentResult(double distance, double weightedDistance, Point2D closestPoint2D,
-                            Point3D closestPoint, Segment3D segment) {
-            this.distance = distance;
-            this.weightedDistance = weightedDistance;
-            this.closestPoint2D = closestPoint2D;
-            this.closestPoint = closestPoint;
-            this.segment = segment;
-        }
-    }
-
-    /**
-     * Find nearest segment by a given metric - uses parallel streams if enabled and list is large enough.
-     */
-    private NearestSegmentResult findNearestSegmentBy(Point2D point, List<Segment3D> segments,
-                                                       java.util.function.ToDoubleFunction<NearestSegmentResult> metric) {
-        if (segments.isEmpty()) return null;
-
-        Stream<Segment3D> stream;
-        if (useParallel && segments.size() > parallelThreshold) {
-            stream = segments.parallelStream();
-        } else {
-            stream = segments.stream();
-        }
-
-        return stream
-            .map(seg -> {
-                MathUtils.DistanceResult result = MathUtils.distanceToLineSegment(point, seg);
-                double z = MathUtils.lerp(seg.srt.z, seg.end.z, result.parameter);
-                double weightedDist = result.distance;
-                return new NearestSegmentResult(
-                    result.distance,
-                    weightedDist,
-                    result.closestPoint,
-                    new Point3D(result.closestPoint.x, result.closestPoint.y, z),
-                    seg
-                );
-            })
-            .min(Comparator.comparingDouble(metric))
-            .orElse(null);
-    }
-
-    private NearestSegmentResult findNearestSegment(Point2D point, List<Segment3D> segments) {
-        return findNearestSegmentBy(point, segments, r -> r.distance);
-    }
-
-    private NearestSegmentResult findNearestSegmentWeighted(Point2D point, List<Segment3D> segments) {
-        return findNearestSegmentBy(point, segments, r -> r.weightedDistance);
-    }
-
-    private double computeResult(double x, double y, List<Segment3D> segments) {
-        Point2D point = new Point2D(x, y);
-
-        switch (returnType) {
-            case DISTANCE:
-                NearestSegmentResult nearestDist = findNearestSegment(point, segments);
-                if (nearestDist == null) {
-                    return evaluateControlFunction(x, y);
-                }
-                return nearestDist.distance;
-
-            case WEIGHTED:
-                NearestSegmentResult nearestWeighted = findNearestSegmentWeighted(point, segments);
-                if (nearestWeighted == null) {
-                    return evaluateControlFunction(x, y);
-                }
-                return nearestWeighted.weightedDistance;
-
-            case ELEVATION:
-            default:
-                NearestSegmentResult nearest = findNearestSegment(point, segments);
-                if (nearest == null) {
-                    return evaluateControlFunction(x, y);
-                }
-                double baseElevation = nearest.closestPoint.z;
-                double slopeContribution = nearest.distance * slope;
-                if (DEBUG_REGION && inDebugRegion(x * gridsize, y * gridsize)) {
-                    System.out.println(String.format(
-                        "dbgRegion result: queryWorld=(%s, %s) -> elev=%s (base=%s + slope*dist=%s*%s) "
-                            + "nearestSeg srtZ=%s endZ=%s closest2D=%s dist=%s",
-                        x * gridsize, y * gridsize, baseElevation + slopeContribution,
-                        baseElevation, nearest.distance, slope,
-                        nearest.segment.srt.z, nearest.segment.end.z,
-                        nearest.closestPoint2D, nearest.distance));
-                }
-                return baseElevation + slopeContribution;
-        }
-    }
-
-    // ========== Pixel Cache Methods ==========
-
-    /**
-     * Get pixel cache statistics as a string for debugging.
-     * Returns a summary of cache hits, misses, and hit rate.
-     */
-    public String getPixelCacheStats() {
-        long hits = pixelCacheHits.get();
-        long misses = pixelCacheMisses.get();
-        long total = hits + misses;
-        double hitRate = total > 0 ? (100.0 * hits / total) : 0;
-        int cacheSize = pixelCache != null ? pixelCache.size() : 0;
-        return String.format("hits=%d, misses=%d, hitRate=%.1f%%, cachedCells=%d",
-            hits, misses, hitRate, cacheSize);
-    }
-
     /**
      * Return a breakdown of chunk build time across the two cache layers.
      * segCollect = time in collectSegmentsForBigChunkFar (reads segment lists from cache,
@@ -3169,316 +2854,6 @@ public class DendrySampler implements Sampler {
     }
 
     /**
-     * Reset pixel cache statistics (useful between benchmark runs).
-     */
-    public void resetPixelCacheStats() {
-        pixelCacheHits.set(0);
-        pixelCacheMisses.set(0);
-    }
-
-    /**
-     * Check if pixel cache is enabled and the return type uses it.
-     */
-    private boolean usesPixelCache() {
-        return cachepixels > 0 && pixelCache != null &&
-               (returnType == DendryReturnType.PIXEL_ELEVATION ||
-                returnType == DendryReturnType.PIXEL_LEVEL ||
-                returnType == DendryReturnType.PIXEL_DEBUG ||
-                returnType == DendryReturnType.PIXEL_RIVER_LEGACY);
-    }
-
-    /**
-     * Get or create pixel cache entry for a cell.
-     * Returns null if caching is disabled.
-     */
-    private CellPixelData getOrCreatePixelCache(int cellX, int cellY) {
-        if (pixelCache == null) return null;
-
-        long key = packKey(cellX, cellY);
-        synchronized (pixelCacheLock) {
-            CellPixelData data = pixelCache.get(key);
-            if (data != null) {
-                data.lastAccessTime = System.nanoTime();
-                return data;
-            }
-
-            // Create new cache entry
-            data = new CellPixelData(cellX, cellY, pixelGridSize);
-
-            // Check if we need to evict old entries
-            evictIfNeeded(data.getMemorySize());
-
-            pixelCache.put(key, data);
-            return data;
-        }
-    }
-
-    /**
-     * Get cached pixel data for a cell (without creating).
-     */
-    private CellPixelData getCachedPixelData(int cellX, int cellY) {
-        if (pixelCache == null) return null;
-
-        long key = packKey(cellX, cellY);
-        synchronized (pixelCacheLock) {
-            CellPixelData data = pixelCache.get(key);
-            if (data != null) {
-                data.lastAccessTime = System.nanoTime();
-            }
-            return data;
-        }
-    }
-
-    /**
-     * Evict oldest cache entries if total memory exceeds limit.
-     */
-    private void evictIfNeeded(int additionalBytes) {
-        if (pixelCache == null) return;
-
-        int totalBytes = additionalBytes;
-        for (CellPixelData data : pixelCache.values()) {
-            totalBytes += data.getMemorySize();
-        }
-
-        while (totalBytes > MAX_PIXEL_CACHE_BYTES && !pixelCache.isEmpty()) {
-            // Find oldest entry
-            long oldestKey = -1;
-            long oldestTime = Long.MAX_VALUE;
-
-            for (Map.Entry<Long, CellPixelData> entry : pixelCache.entrySet()) {
-                if (entry.getValue().lastAccessTime < oldestTime) {
-                    oldestTime = entry.getValue().lastAccessTime;
-                    oldestKey = entry.getKey();
-                }
-            }
-
-            if (oldestKey != -1) {
-                CellPixelData removed = pixelCache.remove(oldestKey);
-                if (removed != null) {
-                    totalBytes -= removed.getMemorySize();
-                }
-            } else {
-                break;
-            }
-        }
-    }
-
-    /**
-     * Convert world coordinates to pixel coordinates within a cell.
-     * @param worldX World X coordinate (already divided by gridsize)
-     * @param worldY World Y coordinate (already divided by gridsize)
-     * @param cellX Cell X index
-     * @param cellY Cell Y index
-     * @return Pixel coordinates [px, py] or null if out of bounds
-     */
-    private int[] worldToPixel(double worldX, double worldY, int cellX, int cellY) {
-        // Position within cell (0 to 1)
-        double localX = worldX - cellX;
-        double localY = worldY - cellY;
-
-        // Convert to pixel coordinates
-        int px = (int) Math.floor(localX * pixelGridSize);
-        int py = (int) Math.floor(localY * pixelGridSize);
-
-        if (px >= 0 && px < pixelGridSize && py >= 0 && py < pixelGridSize) {
-            return new int[] { px, py };
-        }
-        return null;
-    }
-
-    /**
-     * Sample segments into the pixel cache for a cell.
-     * Walks along each segment and marks pixels it crosses.
-     * For PIXEL_DEBUG mode, also marks endpoint positions with appropriate point types.
-     */
-    private void sampleSegmentsToPixelCache(SegmentList segmentList, CellPixelData cache) {
-        double cellX = cache.cellX;
-        double cellY = cache.cellY;
-        boolean isDebugMode = (returnType == DendryReturnType.PIXEL_DEBUG);
-
-        for (SegmentIdx seg : segmentList.getSegments()) {
-            // Resolve segment endpoints from SegmentList
-            Point3D srtPos = seg.getSrt(segmentList);
-            Point3D endPos = seg.getEnd(segmentList);
-            PointType srtType = seg.getSrtType(segmentList);
-            PointType endType = seg.getEndType(segmentList);
-
-            // Get segment bounds in cell-local coordinates
-            double ax = srtPos.x - cellX;
-            double ay = srtPos.y - cellY;
-            double bx = endPos.x - cellX;
-            double by = endPos.y - cellY;
-
-            // Skip if segment is entirely outside the cell (with margin for point radius)
-            double margin = isDebugMode ? 3.0 / pixelGridSize : 0;
-            if ((ax < -margin && bx < -margin) || (ax >= 1 + margin && bx >= 1 + margin) ||
-                (ay < -margin && by < -margin) || (ay >= 1 + margin && by >= 1 + margin)) {
-                continue;
-            }
-
-            // Sample along the segment at pixel resolution (for segment line)
-            double segLength = seg.length(segmentList);
-            double pixelSize = 1.0 / pixelGridSize;
-            int numSamples = Math.max(2, (int) Math.ceil(segLength / pixelSize * 2));
-
-            // Determine if we should use B-spline interpolation
-            boolean useSpline = USE_BSPLINE_PIXEL_SAMPLING && seg.hasTangents();
-
-            // Precompute tangent scale for Hermite interpolation
-            double tangentScale = useSpline ? segLength * curvature : 0;
-
-            for (int i = 0; i <= numSamples; i++) {
-                double t = (double) i / numSamples;
-                Point3D pt;
-
-                if (useSpline) {
-                    // Cubic Hermite spline interpolation
-                    double t2 = t * t;
-                    double t3 = t2 * t;
-                    double h00 = 2 * t3 - 3 * t2 + 1;
-                    double h10 = t3 - 2 * t2 + t;
-                    double h01 = -2 * t3 + 3 * t2;
-                    double h11 = t3 - t2;
-
-                    double x = h00 * srtPos.x + h10 * (seg.tangentSrt != null ? seg.tangentSrt.x * tangentScale : 0)
-                             + h01 * endPos.x + h11 * (seg.tangentEnd != null ? seg.tangentEnd.x * tangentScale : 0);
-                    double y = h00 * srtPos.y + h10 * (seg.tangentSrt != null ? seg.tangentSrt.y * tangentScale : 0)
-                             + h01 * endPos.y + h11 * (seg.tangentEnd != null ? seg.tangentEnd.y * tangentScale : 0);
-                    double z = MathUtils.lerp(srtPos.z, endPos.z, t);
-
-                    pt = new Point3D(x, y, z);
-                } else {
-                    // Linear interpolation
-                    pt = seg.lerp(segmentList, t);
-                }
-
-                double localX = pt.x - cellX;
-                double localY = pt.y - cellY;
-
-                // Check if point is within cell
-                if (localX >= 0 && localX < 1 && localY >= 0 && localY < 1) {
-                    int px = (int) (localX * pixelGridSize);
-                    int py = (int) (localY * pixelGridSize);
-
-                    if (px >= 0 && px < pixelGridSize && py >= 0 && py < pixelGridSize) {
-                        float elevation = (float) pt.z;
-                        byte level = (byte) seg.level;
-                        // Use value 0 for segment lines so point types (KNOT=0+, TRUNK=2, etc.) take priority
-                        cache.setPixel(px, py, elevation, level, (byte) 0);
-                    }
-                }
-            }
-
-            // In debug mode, mark endpoints with their point types and radius
-            if (isDebugMode) {
-                // Mark start point
-                if (ax >= -0.1 && ax < 1.1 && ay >= -0.1 && ay < 1.1) {
-                    int px = (int) (ax * pixelGridSize);
-                    int py = (int) (ay * pixelGridSize);
-                    float elevation = (float) srtPos.z;
-                    byte level = (byte) seg.level;
-                    // pointType from PointType enum value
-                    byte pointType = (byte) srtType.getValue();
-                    cache.markPointWithRadius(px, py, elevation, level, pointType, 2);
-                }
-
-                // Mark end point
-                if (bx >= -0.1 && bx < 1.1 && by >= -0.1 && by < 1.1) {
-                    int px = (int) (bx * pixelGridSize);
-                    int py = (int) (by * pixelGridSize);
-                    float elevation = (float) endPos.z;
-                    byte level = (byte) seg.level;
-                    // pointType from PointType enum value
-                    byte pointType = (byte) endType.getValue();
-                    cache.markPointWithRadius(px, py, elevation, level, pointType, 2);
-                }
-            }
-        }
-    }
-
-    /**
-     * Lookup pixel data for a world coordinate.
-     * Returns the elevation or level based on return type.
-     * Returns NaN if no pixel data is available.
-     */
-    private double lookupPixelValue(double worldX, double worldY) {
-        // Get cell coordinates
-        int cellX = MathUtils.floor(worldX);
-        int cellY = MathUtils.floor(worldY);
-
-        CellPixelData cache = getCachedPixelData(cellX, cellY);
-        if (cache == null) {
-            return Double.NaN;
-        }
-
-        int[] pixel = worldToPixel(worldX, worldY, cellX, cellY);
-        if (pixel == null) {
-            return Double.NaN;
-        }
-
-        PixelData data = cache.getPixel(pixel[0], pixel[1]);
-        if (data == null) {
-            return Double.NaN;
-        }
-
-        if (returnType == DendryReturnType.PIXEL_ELEVATION) {
-            // Add slope contribution based on distance to nearest pixel center
-            double pixelCenterX = cellX + (data.xOffset + 0.5) / pixelGridSize;
-            double pixelCenterY = cellY + (data.yOffset + 0.5) / pixelGridSize;
-            double dist = Math.sqrt((worldX - pixelCenterX) * (worldX - pixelCenterX) +
-                                    (worldY - pixelCenterY) * (worldY - pixelCenterY));
-            return data.elevation + dist * slope * gridsize;
-        } else if (returnType == DendryReturnType.PIXEL_DEBUG) {
-            // Debug mode: return point type as value
-            // PointType enum: ORIGINAL=0, TRUNK=1, KNOT=2, LEAF=3, segment line=-1
-            // We return higher values for more "special" point types:
-            //   4 = LEAF (branch endpoint)
-            //   3 = KNOT (subdivision point)
-            //   2 = TRUNK (main flow path)
-            //   1 = ORIGINAL (initial star/point)
-            //   0 = segment line only (pointType=-1)
-            //  -1 = no data
-            // Direct mapping: return pointType
-            return data.pointType;
-        } else if (returnType == DendryReturnType.PIXEL_RIVER_LEGACY) {
-            // River mode: we're on a segment, so distance is 0 -> return 0 (river)
-            return 0;
-        } else {
-            // PIXEL_LEVEL
-            return data.level;
-        }
-    }
-
-    /**
-     * Get river width at a point, applying level-based falloff.
-     * @param worldX World X coordinate (normalized)
-     * @param worldY World Y coordinate (normalized)
-     * @param level Segment level (0-5)
-     * @return River width in normalized coordinates
-     */
-    private double getRiverWidth(double worldX, double worldY, int level) {
-        double baseWidth;
-        if (riverwidthSampler != null) {
-            baseWidth = riverwidthSampler.getSample(controlSeed(), worldX * gridsize, worldY * gridsize);
-            if (baseWidth > defaultRiverwidth) {
-                if (!warnedRiverwidth) {
-                    warnedRiverwidth = true;
-                    LOGGER.warn("riverwidthSampler returned {} which exceeds default-riverwidth {}; clamping",
-                                baseWidth, defaultRiverwidth);
-                }
-                baseWidth = defaultRiverwidth;
-            }
-        } else {
-            baseWidth = defaultRiverwidth;
-        }
-        // Apply level-based falloff: width * (0.6^level)
-        double levelWidth = baseWidth * Math.pow(riverWidthFalloff, level);
-        // Minimum width is 2x pixel resolution
-        double minWidth = 2.0 * cachepixels;
-        return Math.max(levelWidth, minWidth) / gridsize;  // Normalize to cell units
-    }
-
-    /**
      * Get border width at a point.
      * @param worldX World X coordinate (normalized)
      * @param worldY World Y coordinate (normalized)
@@ -3500,186 +2875,6 @@ public class DendrySampler implements Sampler {
             width = defaultBorderwidth;
         }
         return width / gridsize;  // Normalize to cell units
-    }
-
-    /**
-     * Find the nearest segment pixel within a search radius.
-     * Searches the current cell and adjacent cells if needed.
-     * @param worldX World X coordinate (normalized)
-     * @param worldY World Y coordinate (normalized)
-     * @param maxSearchRadius Maximum search radius in normalized coordinates
-     * @return Array of [distance, level] or null if no segment found
-     */
-    private double[] findNearestSegmentPixel(double worldX, double worldY, double maxSearchRadius) {
-        int cellX = MathUtils.floor(worldX);
-        int cellY = MathUtils.floor(worldY);
-
-        // Convert search radius to pixels
-        int maxPixelRadius = (int) Math.ceil(maxSearchRadius * pixelGridSize) + 1;
-
-        // Get local pixel coordinates
-        double localX = worldX - cellX;
-        double localY = worldY - cellY;
-        int centerPx = (int) (localX * pixelGridSize);
-        int centerPy = (int) (localY * pixelGridSize);
-
-        double bestDistSq = Double.MAX_VALUE;
-        int bestLevel = -1;
-
-        // Search in expanding rings
-        for (int radius = 0; radius <= maxPixelRadius; radius++) {
-            // If we've found a segment within current radius, stop
-            if (bestDistSq <= radius * radius) {
-                break;
-            }
-
-            // Search ring at this radius
-            for (int dy = -radius; dy <= radius; dy++) {
-                for (int dx = -radius; dx <= radius; dx++) {
-                    // Only process pixels on the ring edge (optimization)
-                    if (Math.abs(dx) != radius && Math.abs(dy) != radius) {
-                        continue;
-                    }
-
-                    int px = centerPx + dx;
-                    int py = centerPy + dy;
-
-                    // Determine which cell this pixel is in
-                    int checkCellX = cellX;
-                    int checkCellY = cellY;
-                    int checkPx = px;
-                    int checkPy = py;
-
-                    // Handle crossing into adjacent cells
-                    if (px < 0) {
-                        checkCellX = cellX - 1;
-                        checkPx = px + pixelGridSize;
-                    } else if (px >= pixelGridSize) {
-                        checkCellX = cellX + 1;
-                        checkPx = px - pixelGridSize;
-                    }
-                    if (py < 0) {
-                        checkCellY = cellY - 1;
-                        checkPy = py + pixelGridSize;
-                    } else if (py >= pixelGridSize) {
-                        checkCellY = cellY + 1;
-                        checkPy = py - pixelGridSize;
-                    }
-
-                    // Get cache for this cell
-                    CellPixelData cache = getCachedPixelData(checkCellX, checkCellY);
-                    if (cache == null || !cache.populated) {
-                        continue;
-                    }
-
-                    PixelData data = cache.getPixel(checkPx, checkPy);
-                    if (data != null) {
-                        // Calculate distance in normalized coordinates
-                        double pixelWorldX = checkCellX + (checkPx + 0.5) / pixelGridSize;
-                        double pixelWorldY = checkCellY + (checkPy + 0.5) / pixelGridSize;
-                        double distSq = (worldX - pixelWorldX) * (worldX - pixelWorldX) +
-                                       (worldY - pixelWorldY) * (worldY - pixelWorldY);
-
-                        if (distSq < bestDistSq) {
-                            bestDistSq = distSq;
-                            bestLevel = data.level;
-                        }
-                    }
-                }
-            }
-        }
-
-        if (bestLevel >= 0) {
-            return new double[] { Math.sqrt(bestDistSq), bestLevel };
-        }
-        return null;
-    }
-
-    /**
-     * Evaluate using pixel cache - checks cache first, computes if needed.
-     */
-    private double evaluateWithPixelCache(long seed, double x, double y) {
-        // x, y are already in normalized coordinates (divided by gridsize)
-        int cellX = MathUtils.floor(x);
-        int cellY = MathUtils.floor(y);
-
-        // Check if cell is already cached and populated
-        CellPixelData cache = getCachedPixelData(cellX, cellY);
-        if (cache != null && cache.populated) {
-            // CACHE HIT: Cell is already computed - look up pixel value directly
-            pixelCacheHits.incrementAndGet();
-            double value = lookupPixelValue(x, y);
-            // If pixel has data, return it
-            if (!Double.isNaN(value)) {
-                return value;
-            }
-            // Pixel is empty - handle based on return type
-            if (returnType == DendryReturnType.PIXEL_RIVER_LEGACY) {
-                return evaluateRiverDistance(x, y);
-            }
-            return -1;
-        }
-
-        // CACHE MISS: Cell not computed yet - create/get cache entry and compute
-        pixelCacheMisses.incrementAndGet();
-        cache = getOrCreatePixelCache(cellX, cellY);
-
-        // Compute all segments for this cell
-        SegmentList allSegments = computeAllSegmentsForCell(seed, cellX, cellY);
-
-        // Sample segments into pixel cache
-        if (cache != null) {
-            sampleSegmentsToPixelCache(allSegments, cache);
-            cache.populated = true;  // Mark as populated AFTER sampling
-        }
-
-        // Lookup the value
-        double value = lookupPixelValue(x, y);
-        // If pixel has data, return it
-        if (!Double.isNaN(value)) {
-            return value;
-        }
-        // Pixel is empty - handle based on return type
-        if (returnType == DendryReturnType.PIXEL_RIVER_LEGACY) {
-            return evaluateRiverDistance(x, y);
-        }
-        return 0;
-    }
-
-    /**
-     * Evaluate river/border classification for a point not directly on a segment.
-     * Searches for nearest segment and compares distance to river/border widths.
-     * @param x Normalized X coordinate
-     * @param y Normalized Y coordinate
-     * @return 0 = river, 1 = border, 2 = outside
-     */
-    private double evaluateRiverDistance(double x, double y) {
-        // Get max search radius (river width + border width at level 0)
-        double maxRiverWidth = getRiverWidth(x, y, 0);
-        double borderWidth = getBorderWidth(x, y);
-        double maxSearchRadius = maxRiverWidth + borderWidth;
-
-        // Find nearest segment pixel
-        double[] nearest = findNearestSegmentPixel(x, y, maxSearchRadius);
-        if (nearest == null) {
-            // No segment found within search radius - outside river/border
-            return 2;
-        }
-
-        double distance = nearest[0];
-        int level = (int) nearest[1];
-
-        // Get river width for this level
-        double riverWidth = getRiverWidth(x, y, level);
-
-        // Classify based on distance
-        if (distance < riverWidth) {
-            return 0;  // Within river
-        } else if (distance < riverWidth + borderWidth) {
-            return 1;  // Within border
-        } else {
-            return 2;  // Outside
-        }
     }
 
     /**

@@ -2,67 +2,23 @@ package dendryterra;
 
 /**
  * Enum representing the different return value types for the Dendry sampler.
+ *
+ * <p>All live return types resolve through the chunked BigChunk cache. Every value below is
+ * reachable in production either directly (via the {@code return:} config) or through the
+ * y-value sidechannel on a {@link #PIXEL_RIVER} instance (see {@code DendrySampler.getSample}).
  */
 public enum DendryReturnType {
-    /**
-     * Returns the Euclidean distance to the closest branch.
-     */
-    DISTANCE,
-
-    /**
-     * Returns the weighted distance to the "closest" branch,
-     * where distance is weighted according to branch level.
-     * Higher resolution levels have less weight.
-     */
-    WEIGHTED,
-
-    /**
-     * Returns the elevation difference from the root branch.
-     */
-    ELEVATION,
-
-    /**
-     * Returns the elevation from cached pixel data.
-     * Requires cachepixels > 0 to be set.
-     * Uses pre-computed pixel grid for faster lookups after initial cell computation.
-     */
-    PIXEL_ELEVATION,
-
-    /**
-     * Returns the resolution level from cached pixel data.
-     * Requires cachepixels > 0 to be set.
-     * Uses pre-computed pixel grid for faster lookups after initial cell computation.
-     */
-    PIXEL_LEVEL,
-
-    /**
-     * Debug mode for visualizing point types in cached pixel data.
-     * Requires cachepixels > 0 to be set.
-     * Returns:
-     *   3 - Within 2 pixels of an original star/point
-     *   2 - Within 2 pixels of a subdivision point
-     *   1 - On a segment
-     *  -1 - Empty (no data)
-     */
-    PIXEL_DEBUG,
-
-    /**
-     * Legacy river detection mode using cached pixel data.
-     * Requires cachepixels > 0 to be set.
-     * Uses riverwidth and borderwidth samplers to determine thresholds.
-     * River width per level = riverwidth * (0.6^level), minimum 2x pixel resolution.
-     * Returns:
-     *   0 - Within river (distance to segment < river width for that level)
-     *   1 - Within border (distance to segment < river width + border width)
-     *   2 - Outside river and border
-     */
-    PIXEL_RIVER_LEGACY,
 
     /**
      * Optimized river detection mode using chunked caching system.
      * Each chunk is 256x256 blocks, where each block stores normalized elevation and distance.
      * Uses bigchunk cache (20 MB) and segment list cache (20 MB) for performance.
      * Returns de-quantized distance as a double value.
+     *
+     * <p>This is the production default. Its y-value sidechannel additionally reaches
+     * PIXEL_RIVER_CTRL (0&lt;y&lt;2), the level nibble (2&le;y&lt;3), the dist-to-change nibble
+     * (y&ge;3), PIXEL_RIVER_FAR (-2&lt;y&lt;0), PIXEL_RIVER_FAR2 (-3&lt;y&le;-2), and
+     * PIXEL_RIVER_FAR_NORM (y&le;-3). x/z = NaN returns the river-width falloff for level y.
      */
     PIXEL_RIVER,
 
@@ -88,6 +44,10 @@ public enum DendryReturnType {
      * Uses the same 4x4 distance+normal cache per BigChunk for sub-cell accuracy by projecting
      * the query offset from the cell center onto the stored perpendicular normal direction.
      * Also accessible via PIXEL_RIVER with y in [-3, -2).
+     *
+     * <p>NOTE (WI-3.2): This IS reachable in production — CHIMERA's
+     * {@code continentalRiverDistSparseFarGrid} sampler queries y = -2.0, which dispatches here
+     * (not to PIXEL_RIVER_FAR). Its long-term fate is an open decision for the owner; kept for now.
      */
     PIXEL_RIVER_FAR2,
 

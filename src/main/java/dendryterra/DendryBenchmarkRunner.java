@@ -53,7 +53,7 @@ public class DendryBenchmarkRunner {
             parallelThreshold,
             ConstellationScale, constellationShape,
             tangentAngle,
-            0.0,    // cachepixels disabled
+            1.0,    // cachepixels (BigChunk resolution)
             0.1, 0.01,  // slopeWhenStraight, lowestSlopeCutoff
             0,          // debug
             null, 16.0, // riverwidthSampler, defaultRiverwidth
@@ -76,7 +76,7 @@ public class DendryBenchmarkRunner {
             parallelThreshold,
             ConstellationScale, constellationShape,
             tangentAngle,
-            0.0,    // cachepixels disabled
+            1.0,    // cachepixels (BigChunk resolution)
             0.1, 0.01,  // slopeWhenStraight, lowestSlopeCutoff
             0,          // debug
             null, 16.0, // riverwidthSampler, defaultRiverwidth
@@ -99,7 +99,7 @@ public class DendryBenchmarkRunner {
             parallelThreshold,
             ConstellationScale, constellationShape,
             tangentAngle,
-            0.0,    // cachepixels disabled
+            1.0,    // cachepixels (BigChunk resolution)
             0.1, 0.01,  // slopeWhenStraight, lowestSlopeCutoff
             0,          // debug
             null, 16.0, // riverwidthSampler, defaultRiverwidth
@@ -122,7 +122,7 @@ public class DendryBenchmarkRunner {
             parallelThreshold,
             ConstellationScale, constellationShape,
             tangentAngle,
-            0.0,    // cachepixels disabled
+            1.0,    // cachepixels (BigChunk resolution)
             0.1, 0.01,  // slopeWhenStraight, lowestSlopeCutoff
             0,          // debug
             null, 16.0, // riverwidthSampler, defaultRiverwidth
@@ -144,7 +144,7 @@ public class DendryBenchmarkRunner {
             true, false, parallelThreshold,
             ConstellationScale, constellationShape,
             tangentAngle,
-            0.0,    // cachepixels disabled
+            1.0,    // cachepixels (BigChunk resolution)
             0.1, 0.01,  // slopeWhenStraight, lowestSlopeCutoff
             0,          // debug
             null, 16.0, // riverwidthSampler, defaultRiverwidth
@@ -156,30 +156,7 @@ public class DendryBenchmarkRunner {
         );
         cases.add(new TestCase("High Resolution", "n=3, all optimizations ON", highRes, "Baseline"));
 
-        // 6. CachePixels Enabled
-        DendrySampler cachePixelsEnabled = new DendrySampler(
-            n, epsilon, slope, gridsize,
-            DendryReturnType.PIXEL_LEVEL, null, salt,
-            null, defaultBranches,
-            curvature,
-            true,   // useParallel
-            false,  // debugTiming
-            parallelThreshold,
-            ConstellationScale, constellationShape,
-            tangentAngle,
-            1.0,    // cachepixels enabled
-            0.1, 0.01,  // slopeWhenStraight, lowestSlopeCutoff
-            0,          // debug
-            null, 16.0, // riverwidthSampler, defaultRiverwidth
-            null, 20.0, // borderwidthSampler, defaultBorderwidth
-            0.7,        // riverWidthFalloff (default)
-            max, maxDist, // max, maxDist
-            500, // maxSegmentsPerLevel
-            15.0 // heightChangeMaxDist
-        );
-        cases.add(new TestCase("CachePixels Enabled", "parallel=ON, splines=ON, cachepixels=1.0", cachePixelsEnabled, "Baseline"));
-
-        // 7. PIXEL_RIVER
+        // 6. PIXEL_RIVER (live production distance path)
         DendrySampler pixelRiver = new DendrySampler(
             n, epsilon, slope, gridsize,
             DendryReturnType.PIXEL_RIVER, null, salt,
@@ -200,32 +177,9 @@ public class DendryBenchmarkRunner {
             500, // maxSegmentsPerLevel
             15.0 // heightChangeMaxDist
         );
-        cases.add(new TestCase("PIXEL_RIVER", "new chunked cache, cachepixels=1.0, max=2.0, maxDist=50.0", pixelRiver, "PIXEL_RIVER_LEGACY"));
+        cases.add(new TestCase("PIXEL_RIVER", "chunked cache distance mode, cachepixels=1.0", pixelRiver, "Baseline"));
 
-        // 8. PIXEL_RIVER_LEGACY (for comparison)
-        DendrySampler pixelRiverLegacy = new DendrySampler(
-            n, epsilon, slope, gridsize,
-            DendryReturnType.PIXEL_RIVER_LEGACY, null, salt,
-            null, defaultBranches,
-            curvature,
-            true,   // useParallel
-            false,  // debugTiming
-            parallelThreshold,
-            ConstellationScale, constellationShape,
-            tangentAngle,
-            1.0,    // cachepixels enabled
-            0.1, 0.01,  // slopeWhenStraight, lowestSlopeCutoff
-            0,          // debug
-            null, 16.0, // riverwidthSampler, defaultRiverwidth
-            null, 20.0, // borderwidthSampler, defaultBorderwidth
-            0.7,        // riverWidthFalloff (default)
-            max, maxDist, // max, maxDist
-            500, // maxSegmentsPerLevel
-            15.0 // heightChangeMaxDist
-        );
-        cases.add(new TestCase("PIXEL_RIVER_LEGACY", "legacy pixel cache implementation", pixelRiverLegacy, "Baseline"));
-
-        // 9. PIXEL_RIVER_CTRL (returns elevation instead of distance)
+        // 7. PIXEL_RIVER_CTRL (returns elevation instead of distance)
         DendrySampler pixelRiverCtrl = new DendrySampler(
             n, epsilon, slope, gridsize,
             DendryReturnType.PIXEL_RIVER_CTRL, null, salt,
@@ -246,7 +200,7 @@ public class DendryBenchmarkRunner {
             500, // maxSegmentsPerLevel
             15.0 // heightChangeMaxDist
         );
-        cases.add(new TestCase("PIXEL_RIVER_CTRL", "chunked cache elevation mode, cachepixels=1.0", pixelRiverCtrl, "PIXEL_ELEVATION"));
+        cases.add(new TestCase("PIXEL_RIVER_CTRL", "chunked cache elevation mode, cachepixels=1.0", pixelRiverCtrl, "Baseline"));
 
         return cases;
     }
@@ -377,7 +331,7 @@ public class DendryBenchmarkRunner {
         double epsilon = 0.0;
         double slope = 0.005;
         double gridsize = 64.0;
-        DendryReturnType returnType = DendryReturnType.DISTANCE;
+        DendryReturnType returnType = DendryReturnType.PIXEL_RIVER;
         long salt = 12345;
         int defaultBranches = 2;
         double curvature = 0.5;
@@ -417,7 +371,6 @@ public class DendryBenchmarkRunner {
             System.out.println("-".repeat(60));
 
             // Reset stats before each test (caches are fresh per sampler instance)
-            testCase.sampler.resetPixelCacheStats();
             testCase.sampler.resetChunkBuildStats();
 
             DendryBenchmark.BenchmarkResult result;
@@ -445,13 +398,6 @@ public class DendryBenchmarkRunner {
                 System.out.printf("  Chunk build:  %s%n", chunkReport);
                 System.out.printf("  BigChunk mem: %s%n", testCase.sampler.getBigChunkCacheStats());
                 System.out.printf("  Seg cache:    %s%n", testCase.sampler.getSegmentCacheStats());
-                System.out.println();
-            }
-
-            // Print pixel cache stats if relevant
-            String cacheStats = testCase.sampler.getPixelCacheStats();
-            if (cacheStats.contains("hits=") && !cacheStats.startsWith("hits=0, misses=0")) {
-                System.out.printf("  Pixel cache:  %s%n", cacheStats);
                 System.out.println();
             }
 
