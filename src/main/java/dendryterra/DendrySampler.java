@@ -197,8 +197,6 @@ public class DendrySampler implements Sampler {
     private final double canonChunkSizeGrid;      // CANON_CHUNK_WORLD / gridsize
     /** Canonical block size in grid units = CANON_CHUNK_WORLD / 256 / gridsize (== 1.0 / gridsize). */
     private final double canonBlockSizeGrid;
-    /** Canonical far-cell size in grid units = CANON_CHUNK_WORLD / 64 / gridsize (== 4.0 / gridsize). */
-    private final double canonFarCellSizeGrid;
     /** Canonical far-distance quantisation step in world units = CANON_CHUNK_WORLD / 256 (== 1.0). */
     static final double CANON_FAR_QUANT_WORLD = CANON_CHUNK_WORLD / BigChunk.BLOCK_GRID;
 
@@ -263,7 +261,6 @@ public class DendrySampler implements Sampler {
         // footprint. All former cachepixels coupling points read these instead of cachepixels.
         this.canonChunkSizeGrid   = CANON_CHUNK_WORLD / gridsize;
         this.canonBlockSizeGrid   = (CANON_CHUNK_WORLD / BigChunk.BLOCK_GRID) / gridsize;
-        this.canonFarCellSizeGrid = (CANON_CHUNK_WORLD / BigChunk.FAR_GRID)   / gridsize;
         this.returnType = returnType;
         this.controlSampler = controlSampler;
         this.salt = salt;
