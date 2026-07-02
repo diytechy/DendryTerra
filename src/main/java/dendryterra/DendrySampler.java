@@ -164,8 +164,43 @@ public class DendrySampler implements Sampler {
     private final double slopeWhenStraight; // Slope threshold for full tangent alignment (0-1)
     private final double lowestSlopeCutoff; // Minimum slope cutoff for point rejection
 
-    // Pixel cache parameters
-    private final double cachepixels;     // Block size in world units (BigChunk resolution)
+    // ── cachepixels / BigChunk footprint decoupling (WI-3.3) ──
+    //
+    // Historically `cachepixels` did double duty: it was BOTH the BigChunk block size in
+    // world units AND, through it, the chunk world footprint (cachepixels * 256), the far-cell
+    // size (cachepixels * 4), the rasterisation sample density, the cone-sweep step, and the
+    // far-cache quantisation step. That made every sampler output depend on cachepixels: a
+    // query at a fixed world coordinate hit a different block/cell and a different quantisation
+    // grid at cachepixels=1.0 vs 2.0, so the two produced different values (see USAGE_AUDIT.md
+    // §4, coupling points 1-6).
+    //
+    // WI-3.3 fixes the BigChunk world footprint to the CANONICAL cachepixels=1.0 geometry so
+    // the sampler output is IDENTICAL for any cachepixels value:
+    //   * chunk world footprint  = 256 world units      (was cachepixels * 256)
+    //   * block size             = 1 world unit         (was cachepixels)
+    //   * far-cell size          = 256/64 = 4 world units
+    // These are stored below in GRID coordinates (world / gridsize) once, in the constructor,
+    // and every former coupling point reads the stored value instead of recomputing
+    // `cachepixels / gridsize`. cachepixels is thereby demoted to a pure memory/latency knob:
+    // it scales the resident BigChunk LRU budget (canonicalCacheBudgetBytes below) WITHOUT
+    // changing any block address, far cell, sample density, cone step, or quantisation step —
+    // so it can never alter output.
+    //
+    // The canonical block size is deliberately expressed as `CANON_CHUNK_WORLD / BLOCK_GRID`
+    // (256 / 256 = 1.0) rather than a bare `1.0`, so that if the canonical footprint is ever
+    // retuned the block size, far step, sample density and cone step all follow from one seam.
+    private final double cachepixels;     // Demoted: memory/latency knob only (LRU budget scale)
+
+    /** Canonical BigChunk world footprint in world units (matches historical cachepixels=1.0). */
+    static final double CANON_CHUNK_WORLD = 256.0;
+    /** Canonical BigChunk world footprint in grid units. */
+    private final double canonChunkSizeGrid;      // CANON_CHUNK_WORLD / gridsize
+    /** Canonical block size in grid units = CANON_CHUNK_WORLD / 256 / gridsize (== 1.0 / gridsize). */
+    private final double canonBlockSizeGrid;
+    /** Canonical far-cell size in grid units = CANON_CHUNK_WORLD / 64 / gridsize (== 4.0 / gridsize). */
+    private final double canonFarCellSizeGrid;
+    /** Canonical far-distance quantisation step in world units = CANON_CHUNK_WORLD / 256 (== 1.0). */
+    static final double CANON_FAR_QUANT_WORLD = CANON_CHUNK_WORLD / BigChunk.BLOCK_GRID;
 
     // River width parameters
     private final Sampler riverwidthSampler;    // Sampler for river width at a point
@@ -224,6 +259,11 @@ public class DendrySampler implements Sampler {
         this.epsilon = epsilon;
         this.slope = slope;
         this.gridsize = gridsize;
+        // Fixed (cachepixels-invariant) BigChunk geometry, derived once from the canonical
+        // footprint. All former cachepixels coupling points read these instead of cachepixels.
+        this.canonChunkSizeGrid   = CANON_CHUNK_WORLD / gridsize;
+        this.canonBlockSizeGrid   = (CANON_CHUNK_WORLD / BigChunk.BLOCK_GRID) / gridsize;
+        this.canonFarCellSizeGrid = (CANON_CHUNK_WORLD / BigChunk.FAR_GRID)   / gridsize;
         this.returnType = returnType;
         this.controlSampler = controlSampler;
         this.salt = salt;
@@ -271,7 +311,14 @@ public class DendrySampler implements Sampler {
                 || returnType == DendryReturnType.PIXEL_RIVER_FAR2
                 || returnType == DendryReturnType.PIXEL_RIVER_FAR_NORM) {
             this.segmentListCache = new SegmentListCache();
-            this.bigChunkCache = new BigChunkCache();
+            // WI-3.3: cachepixels is now a pure memory/latency knob. It scales the resident
+            // BigChunk LRU budget inversely with area (÷ cachepixels²), mirroring the old
+            // "each chunk covered cachepixels²× more area ⇒ ~1/cachepixels² chunks resident"
+            // memory profile — but WITHOUT touching output (evicted chunks recompute identically).
+            // cachepixels <= 0 (cache-disabled sentinel) or 1.0 keeps the default budget.
+            double budgetScale = (cachepixels > 0.0) ? (cachepixels * cachepixels) : 1.0;
+            long budget = (long) (BigChunkCache.DEFAULT_MAX_MEMORY / budgetScale);
+            this.bigChunkCache = new BigChunkCache(budget);
         } else {
             this.segmentListCache = null;
             this.bigChunkCache = null;
@@ -2914,7 +2961,9 @@ public class DendrySampler implements Sampler {
 
     private double evaluateWithBigChunkDistance(double gridX, double gridY) {
         BigChunk chunk = getOrEnsureBigChunk(gridX, gridY, false, true);
-        double cpg = cachepixels / gridsize;
+        // WI-3.3 coupling point 2: block index derives from the FIXED canonical block size,
+        // not cachepixels, so a world coordinate maps to the same block at any cachepixels.
+        double cpg = canonBlockSizeGrid;
         int bx = clampBlock(gridToBlockIndex(gridX, chunk.gridOriginX, cpg));
         int by = clampBlock(gridToBlockIndex(gridY, chunk.gridOriginY, cpg));
         int distU8 = chunk.getBlockDistance(bx, by);
@@ -2927,7 +2976,9 @@ public class DendrySampler implements Sampler {
 
     private double evaluateWithBigChunkElevation(double gridX, double gridY) {
         BigChunk chunk = getOrEnsureBigChunk(gridX, gridY, false, true);
-        double cpg = cachepixels / gridsize;
+        // WI-3.3 coupling point 2: block index derives from the FIXED canonical block size,
+        // not cachepixels, so a world coordinate maps to the same block at any cachepixels.
+        double cpg = canonBlockSizeGrid;
         int bx = clampBlock(gridToBlockIndex(gridX, chunk.gridOriginX, cpg));
         int by = clampBlock(gridToBlockIndex(gridY, chunk.gridOriginY, cpg));
         int rawByte = chunk.getBlockElevation(bx, by);
@@ -2943,7 +2994,9 @@ public class DendrySampler implements Sampler {
     /** Query segment level (high nibble). Returns 0-15, 15 = not available. */
     private double evaluateWithBigChunkLevel(double gridX, double gridY) {
         BigChunk chunk = getOrEnsureBigChunk(gridX, gridY, false, true);
-        double cpg = cachepixels / gridsize;
+        // WI-3.3 coupling point 2: block index derives from the FIXED canonical block size,
+        // not cachepixels, so a world coordinate maps to the same block at any cachepixels.
+        double cpg = canonBlockSizeGrid;
         int bx = clampBlock(gridToBlockIndex(gridX, chunk.gridOriginX, cpg));
         int by = clampBlock(gridToBlockIndex(gridY, chunk.gridOriginY, cpg));
         return chunk.getBlockLevelNibble(bx, by);
@@ -2952,7 +3005,9 @@ public class DendrySampler implements Sampler {
     /** Query distance-to-elevation-change (low nibble). Returns world units. */
     private double evaluateWithBigChunkDistChange(double gridX, double gridY) {
         BigChunk chunk = getOrEnsureBigChunk(gridX, gridY, false, true);
-        double cpg = cachepixels / gridsize;
+        // WI-3.3 coupling point 2: block index derives from the FIXED canonical block size,
+        // not cachepixels, so a world coordinate maps to the same block at any cachepixels.
+        double cpg = canonBlockSizeGrid;
         int bx = clampBlock(gridToBlockIndex(gridX, chunk.gridOriginX, cpg));
         int by = clampBlock(gridToBlockIndex(gridY, chunk.gridOriginY, cpg));
         return chunk.getBlockDistChangeNibble(bx, by) / 15.0 * heightChangeMaxDist;
@@ -2960,12 +3015,12 @@ public class DendrySampler implements Sampler {
 
     /**
      * Get the size of a bigchunk in grid coordinate units.
-     * A bigchunk is 256 blocks, each block is cachepixels sized.
-     * cachepixels is in sampler coordinates, so we convert to grid coordinates.
+     * A bigchunk is 256 blocks. WI-3.3: the world footprint is FIXED at the canonical
+     * geometry (CANON_CHUNK_WORLD world units, block size = CANON_CHUNK_WORLD/256) and no
+     * longer scales with cachepixels — this is coupling point 1 (chunk-key mapping) decoupled.
      */
     private double getBigChunkSizeGrid() {
-        double cachepixelsGrid = cachepixels / gridsize;
-        return cachepixelsGrid * 256;
+        return canonChunkSizeGrid;
     }
 
     /**
@@ -3289,8 +3344,9 @@ public class DendrySampler implements Sampler {
     /**
      * Compute the 64x64 far-distance cache for the given BigChunk.
      *
-     * Grid: 64x64 cells, each covering 4x4 cachepixel blocks (4 cachepixels per axis).
-     * Step size: farCellSize / 2 (2 cachepixels per step) for accurate coverage.
+     * Grid: 64x64 cells, each covering 4x4 blocks (canonical far-cell = 4 world units/axis).
+     * Step size: farCellSize / 2 for accurate coverage. WI-3.3: cell size and quantisation
+     * step are FIXED (canonical) and no longer scale with cachepixels.
      *
      * Phase A is intentionally done in double precision. An earlier float-arithmetic
      * SIMD-width-doubling variant produced CPU- and JIT-dependent quantization results:
@@ -3325,7 +3381,10 @@ public class DendrySampler implements Sampler {
 
         // Quantization scale factor (grid dist → quantized units), kept in double for
         // deterministic comparison and quantization.
-        double invCpg   = gridsize / cachepixels;
+        // WI-3.3 coupling point 3: the far-distance UInt8 encodes worldDist / CANON_FAR_QUANT_WORLD
+        // (a FIXED 1-world-unit step), not worldDist / cachepixels. invCpg converts a GRID-space
+        // distance straight to those quantized units: (gridDist * gridsize) / CANON_FAR_QUANT_WORLD.
+        double invCpg   = gridsize / CANON_FAR_QUANT_WORLD;
         double invCpgSq = invCpg * invCpg;
 
         // Track closest segment point per cell for normal computation in Phase B.
@@ -3430,7 +3489,8 @@ public class DendrySampler implements Sampler {
         double MaxRepDist = maxDistGrid * gridsize;
         if (distU8 >= 255) return MaxRepDist;
 
-        return Math.min(distU8 * cachepixels, MaxRepDist);
+        // WI-3.3 coupling point 3 (readback): de-quantize with the FIXED store step, not cachepixels.
+        return Math.min(distU8 * CANON_FAR_QUANT_WORLD, MaxRepDist);
     }
 
     /**
@@ -3453,7 +3513,8 @@ public class DendrySampler implements Sampler {
         int distU8 = chunk.getFarDistance(cellI, cellJ);
         if (distU8 >= 255) return maxDistGrid * gridsize;
 
-        double baseDist = distU8 * cachepixels;
+        // WI-3.3 coupling point 3 (FAR2 readback): de-quantize with the FIXED store step.
+        double baseDist = distU8 * CANON_FAR_QUANT_WORLD;
 
         // Normal: unit vector pointing away from nearest river
         double normalRad = chunk.getFarNormalRadians(cellI, cellJ);
@@ -3493,7 +3554,8 @@ public class DendrySampler implements Sampler {
         int distU8 = chunk.getFarDistance(cellI, cellJ);
         if (distU8 >= 255) return maxDistGrid * gridsize;  // no river in range, return max
 
-        double worldDist = distU8 * cachepixels;  // distance to nearest segment center in world units
+        // WI-3.3 coupling point 6 (FAR_NORM readback): de-quantize with the FIXED store step.
+        double worldDist = distU8 * CANON_FAR_QUANT_WORLD;  // distance to nearest segment center in world units
 
         // Approximate river half-width at the query location (level 0, no per-level falloff).
         // The actual level is unknown without a full block lookup, so level-0 width is used.
@@ -3562,8 +3624,10 @@ public class DendrySampler implements Sampler {
                                           int endFlowLevel,
                                           BigChunk chunk, double chunkSizeGrid) {
         // Pre-compute constants
+        // WI-3.3 coupling point 4: rasterisation sample density and the eval threshold below
+        // DEFINE the output, so they derive from the FIXED canonical block size, never cachepixels.
         double segmentLength = seg.length();
-        double cachepixelsGrid = cachepixels / gridsize;
+        double cachepixelsGrid = canonBlockSizeGrid;
         double elevQuantizeRes = 255.0 / max;
         int numSamples = (int) Math.ceil((segmentLength / cachepixelsGrid) * 2.11);
         if (numSamples < 2) numSamples = 2;
@@ -3898,7 +3962,9 @@ public class DendrySampler implements Sampler {
                                    double riverWidthGrid, double borderWidthGrid, boolean segmentFill, boolean isStartPoint,
                                    double segmentSlope, BigChunk chunk, double chunkSizeGrid, int level,
                                    int levelNibble, double[] layerBaseDistChange, double heightChangeMaxDistGrid) {
-        double cachepixelsGrid = cachepixels / gridsize;
+        // WI-3.3 coupling point 5: the cone-sweep step and per-block indexing here also DEFINE
+        // the output, so they derive from the FIXED canonical block size, never cachepixels.
+        double cachepixelsGrid = canonBlockSizeGrid;
 
         // Determine cone angle and bow direction
         double coneAngle;

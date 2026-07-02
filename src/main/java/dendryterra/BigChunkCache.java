@@ -17,7 +17,18 @@ import java.util.concurrent.atomic.AtomicInteger;
  * creation (far-cache cost) and when blocks are lazily allocated (block cost).
  */
 public class BigChunkCache {
-    private static final long MAX_MEMORY = 20L * 1024 * 1024; // 20 MB hard limit
+    /** Default resident-cache byte budget (used when no explicit budget is supplied). */
+    static final long DEFAULT_MAX_MEMORY = 20L * 1024 * 1024; // 20 MB
+    /**
+     * Resident-cache byte budget. WI-3.3: `cachepixels` no longer changes the per-chunk
+     * resolution or footprint (output is now cachepixels-invariant), so to keep a genuine
+     * memory/latency knob it instead scales THIS budget. A smaller budget keeps fewer chunks
+     * resident (lower memory, more recompute → higher latency); evicted chunks recompute to
+     * bit-identical contents, so output is unaffected. This is the output-neutral successor to
+     * the old "larger cachepixels ⇒ each chunk covers 4× the area ⇒ ~1/4 the chunks resident"
+     * memory behaviour.
+     */
+    private final long MAX_MEMORY;
 
     // Actual heap bytes per chunk layer (flat byte arrays, no per-item object overhead)
     static final long FAR_CACHE_BYTES = 2L * BigChunk.FAR_GRID   * BigChunk.FAR_GRID;   //  8 KB
@@ -36,8 +47,18 @@ public class BigChunkCache {
     private long evictions = 0;
 
     public BigChunkCache() {
+        this(DEFAULT_MAX_MEMORY);
+    }
+
+    /**
+     * @param maxMemoryBytes resident-cache byte budget; must hold at least one full chunk
+     *                       (far + blocks) or eviction could thrash. Clamped to that floor.
+     */
+    public BigChunkCache(long maxMemoryBytes) {
         this.cache = new ConcurrentHashMap<>();
         this.lruCounter = new AtomicInteger(0);
+        long floor = FAR_CACHE_BYTES + BLOCKS_BYTES;
+        this.MAX_MEMORY = Math.max(floor, maxMemoryBytes);
     }
 
     /** Actual heap bytes for one BigChunk based on which arrays are allocated. */
