@@ -90,6 +90,24 @@ tasks.register<JavaExec>("benchmark") {
     jvmArgs("-XX:UseAVX=$avxLevel")
 }
 
+// Parity-snapshot harness for the WI-3.2 behavior-preserving refactor.
+// Writes a bit-for-bit snapshot of the production sampler across all live sub-modes.
+//   parityOut — output CSV path (default parity/baseline.csv)
+// Runs on JDK 25 (same toolchain as the benchmark) so JIT/vectorization matches.
+tasks.register<JavaExec>("parity") {
+    group = "verification"
+    description = "Write a DendrySampler parity snapshot (production config, all live sub-modes)"
+    classpath = sourceSets.main.get().output + configurations["benchmarkRuntimeOnly"]
+    mainClass.set("dendryterra.DendryParityHarness")
+
+    javaLauncher.set(javaToolchains.launcherFor {
+        languageVersion.set(JavaLanguageVersion.of(25))
+    })
+
+    val parityOut = project.findProperty("parityOut") as String? ?: "parity/baseline.csv"
+    args = listOf(parityOut)
+}
+
 tasks.jar {
     archiveBaseName.set("DendryTerra")
 }
