@@ -374,15 +374,26 @@ public class DendrySampler implements Sampler {
         // Capture the world seed (the PIXEL_RIVER branches below sample directly without
         // delegating to the 2D getSample, so we must record it here too).
         this.worldSeed = seed;
+
+        // y-value sidechannel: a single PIXEL_RIVER instance serves several outputs, selected
+        // by the y coordinate. The bands below are the authoritative dispatch (production
+        // consumers in CHIMERA rivers.yml shown in brackets):
+        //
+        //   y >= 3        -> dist-to-next-elevation-change nibble  [continentalRiverBlockDist2Uplift, y=3]
+        //   2 <= y < 3    -> segment level nibble (0-15)           [continentalRiverLevel,            y=2]
+        //   0 <  y < 2    -> river elevation (control readback)    [continentalRiverElev,             y=1]
+        //   -2 < y <= 0*  -> far distance (world units)            [*y=0 falls through to 2D distance]
+        //   -3 < y <= -2  -> far distance w/ normal compensation   [continentalRiverDistSparseFarGrid, y=-2] (FAR2)
+        //   y <= -3       -> normalized far distance               [continentalRiverDistSparseNormalized, y=-3]
+        //
+        // NOTE: y == -2 dispatches to FAR2 (not FAR); y == 0 is not matched here and falls
+        // through to the 2D getSample below, which resolves to the PIXEL_RIVER distance field.
         if (returnType == DendryReturnType.PIXEL_RIVER) {
             if (y >= 3.0) {
-                // 3<=y<4: quantized distance to next elevation change (world units)
                 return evaluateWithBigChunkDistChange(x / gridsize, z / gridsize);
             } else if (y >= 2.0) {
-                // 2<=y<3: segment level (0-15)
                 return evaluateWithBigChunkLevel(x / gridsize, z / gridsize);
             } else if (y > 0.0) {
-                // 0<y<2: elevation (existing behavior)
                 return evaluateWithBigChunkElevation(x / gridsize, z / gridsize);
             } else if (y <= -3.0) {
                 return evaluateWithBigChunkFarDistNorm(x / gridsize, z / gridsize);
@@ -2878,10 +2889,10 @@ public class DendrySampler implements Sampler {
     }
 
     /**
-     * Compute all segments for a specific cell (used for pixel cache population).
-     * Uses cell center coordinates for higher resolution cell lookup.
+     * Compute all segments for a specific level-1 cell (used to fill the segment-list cache
+     * on a miss). Uses the cell center for the higher-resolution cell lookup.
      */
-    private SegmentList computeAllSegmentsForCell(long seed, int cellX, int cellY) {
+    private SegmentList computeAllSegmentsForCell(int cellX, int cellY) {
         Cell cell1 = new Cell(cellX, cellY, 1);
         // Use cell center for consistent higher resolution cell lookup
         double queryCenterX = cellX + 0.5;
@@ -3129,7 +3140,7 @@ public class DendrySampler implements Sampler {
 
                 // If not in cache, compute it
                 if (segmentList == null) {
-                    segmentList = computeAllSegmentsForCell(salt, cellX, cellY);
+                    segmentList = computeAllSegmentsForCell(cellX, cellY);
                     segmentListCache.put(cellSamplerX, cellSamplerY, segmentList);
                 }
 
@@ -3426,6 +3437,10 @@ public class DendrySampler implements Sampler {
      * Evaluate far distance with normal-based offset compensation using the 64x64 far-distance cache.
      * Projects the query's offset from the cell corner (the reference point where the distance
      * was measured) onto the normal direction to adjust the base distance for sub-cell accuracy.
+     *
+     * <p>PENDING DECISION (WI-3.2, owner): this FAR2 mode IS live — reached via the y=-2.0
+     * sidechannel by CHIMERA's continentalRiverDistSparseFarGrid — but its long-term future
+     * (keep, or fold into PIXEL_RIVER_FAR) is an open call for the owner. Kept as-is for now.
      */
     private double evaluateWithBigChunkFarDistance2(double gridX, double gridY) {
         BigChunk chunk = getOrEnsureBigChunk(gridX, gridY, true, false);
