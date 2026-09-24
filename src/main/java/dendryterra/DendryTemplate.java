@@ -307,7 +307,8 @@ public class DendryTemplate implements ValidatedConfigTemplate, ObjectTemplate<S
 
     @Override
     public Sampler get() {
-        return new DendrySampler(
+        // One DendrySampler per world seed: its caches are keyed by cell only (see PerSeedSampler).
+        return new PerSeedSampler(() -> new DendrySampler(
             n, epsilon, slope, gridsize,
             returnType, controlSampler, salt,
             branchesSampler, defaultBranches,
@@ -325,6 +326,6 @@ public class DendryTemplate implements ValidatedConfigTemplate, ObjectTemplate<S
             max, maxDist,
             maxSegmentsPerLevel,
             heightChangeMaxDist
-        );
+        ));
     }
 }
