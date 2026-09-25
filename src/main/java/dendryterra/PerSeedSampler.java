@@ -2,7 +2,8 @@ package dendryterra;
 
 import com.dfsek.seismic.type.sampler.Sampler;
 
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.function.Supplier;
 
 
@@ -16,31 +17,69 @@ import java.util.function.Supplier;
  * callers could overwrite each other's seed mid-computation. Routing each seed to its own instance
  * makes every cache and the captured seed per-seed by construction, without changing the sampler.
  * <p>
+ * <b>Memory.</b> At most {@code dendry.maxSeeds} (system property, default 4) seeds keep an instance;
+ * the least recently used one is dropped when another seed arrives, and {@link #release(long)} drops
+ * a seed explicitly (e.g. when its world unloads). An instance's caches are bounded at about 50 MB
+ * (pixel cache 20 MB + BigChunk cache 20 MB + segment-list cache 10 MB), so one DENDRY sampler holds
+ * at most about {@code maxSeeds x 50 MB}, 200 MB with the defaults; a pack with several DENDRY samplers
+ * multiplies that. A dropped seed that comes back gets a fresh instance that recomputes the same values
+ * (the caches only memoize).
+ * <p>
  * The common case (one world, one seed) costs one volatile read and a long comparison per call.
  */
 public final class PerSeedSampler implements Sampler {
     private final Supplier<DendrySampler> factory;
-    private final ConcurrentHashMap<Long, DendrySampler> bySeed = new ConcurrentHashMap<>();
+    private final int maxSeeds;
+    private final LinkedHashMap<Long, DendrySampler> bySeed; // access order; guarded by itself
     private volatile Entry last;
 
     private record Entry(long seed, DendrySampler sampler) {}
 
     public PerSeedSampler(Supplier<DendrySampler> factory) {
-        this.factory = factory;
+        this(factory, Math.max(1, Integer.getInteger("dendry.maxSeeds", 4)));
     }
 
-    /** The instance for {@code seed}, created on first use. */
+    PerSeedSampler(Supplier<DendrySampler> factory, int maxSeeds) {
+        this.factory = factory;
+        this.maxSeeds = maxSeeds;
+        this.bySeed = new LinkedHashMap<>(8, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<Long, DendrySampler> eldest) {
+                return size() > PerSeedSampler.this.maxSeeds;
+            }
+        };
+    }
+
+    /** The instance for {@code seed}, created on first use (and again after it was dropped). */
     public DendrySampler forSeed(long seed) {
         Entry e = last;
         if(e != null && e.seed == seed) return e.sampler;
-        DendrySampler s = bySeed.computeIfAbsent(seed, k -> factory.get());
+        DendrySampler s;
+        synchronized(bySeed) {
+            s = bySeed.get(seed);
+            if(s == null) {
+                s = factory.get();
+                bySeed.put(seed, s);
+            }
+        }
         last = new Entry(seed, s);
         return s;
     }
 
-    /** Number of seeds seen so far (diagnostics). */
+    /** Drop the instance (and its caches) for {@code seed}, e.g. when the world using it unloads. */
+    public void release(long seed) {
+        synchronized(bySeed) {
+            bySeed.remove(seed);
+        }
+        Entry e = last;
+        if(e != null && e.seed == seed) last = null;
+    }
+
+    /** Number of seeds currently holding an instance (diagnostics). */
     public int seedCount() {
-        return bySeed.size();
+        synchronized(bySeed) {
+            return bySeed.size();
+        }
     }
 
     @Override

@@ -83,6 +83,7 @@ These parameters control how the river network is generated. Since all return ty
 - **Default**: `2`
 - **Range**: -1 to 5
 - **Effect**: Resolution level / recursion depth. Level 0 produces the base constellation (trunk rivers). Each additional level subdivides cells and adds finer tributary branches. Higher values = more detailed networks but exponentially more computation.
+- **Memory per seed**: each world seed gets its own sampler instance (seed isolation), with its own caches of at most about 50 MB (pixel 20 MB + BigChunk 20 MB + segment list 10 MB). At most `dendry.maxSeeds` seeds (JVM system property, default 4) keep an instance, least recently used first, so one DENDRY sampler holds at most about 200 MB with the defaults; a pack with several DENDRY samplers multiplies that. A seed that comes back after being dropped recomputes the same values.
 - **Bypass mode (`n = -1`)**: The sampler becomes fully inert — every query returns the "no river" sentinel for the configured return type. No segments are generated, no sub-samplers (`sampler`, `branches`, `riverwidth`, `borderwidth`) are queried, and no caches (BigChunk, SegmentList, pixel) are allocated. The 4-argument NaN sidechannel is also disabled. Use this to cheaply disable a Dendry layer without removing it from a pipeline. Per-return-type bypass values:
 
   | Return type | Bypass value |
