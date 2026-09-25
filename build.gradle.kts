@@ -30,6 +30,20 @@ dependencies {
     compileOnly("com.github.ben-manes.caffeine:caffeine:3.1.8")
 }
 
+// Tests (JUnit 5 platform); runtime copies of the compileOnly libraries.
+dependencies {
+    testImplementation("org.junit.jupiter:junit-jupiter:6.0.0")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+    testRuntimeOnly("org.slf4j:slf4j-simple:2.0.9")
+}
+// Tests compile and run against the same (compileOnly) libraries Terra provides at runtime.
+configurations.testImplementation.get().extendsFrom(configurations.compileOnly.get())
+
+tasks.test {
+    useJUnitPlatform()
+    testLogging { events("passed", "failed") }
+}
+
 // Separate configuration for running benchmarks standalone
 val benchmarkRuntimeOnly by configurations.creating {
     extendsFrom(configurations.compileOnly.get())

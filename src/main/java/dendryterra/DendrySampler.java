@@ -245,7 +245,9 @@ public class DendrySampler implements Sampler {
         final int gridSize;
         final PixelData[][] pixels;  // [y][x] indexed
         long lastAccessTime;
-        boolean populated;  // True if segments have been sampled into this cache
+        // True once segments have been sampled into this cache. Volatile and written last, inside
+        // synchronized(this), so a reader that sees true also sees every pixel written before it.
+        volatile boolean populated;
 
         CellPixelData(int cellX, int cellY, int gridSize) {
             this.cellX = cellX;
@@ -3624,13 +3626,19 @@ public class DendrySampler implements Sampler {
         pixelCacheMisses.incrementAndGet();
         cache = getOrCreatePixelCache(cellX, cellY);
 
-        // Compute all segments for this cell
-        SegmentList allSegments = computeAllSegmentsForCell(seed, cellX, cellY);
-
-        // Sample segments into pixel cache
         if (cache != null) {
-            sampleSegmentsToPixelCache(allSegments, cache);
-            cache.populated = true;  // Mark as populated AFTER sampling
+            // One thread populates a cell; others wait for it instead of sampling into the same
+            // arrays concurrently (which lost pixel updates and let readers see a half-filled cell).
+            synchronized (cache) {
+                if (!cache.populated) {
+                    SegmentList allSegments = computeAllSegmentsForCell(seed, cellX, cellY);
+                    sampleSegmentsToPixelCache(allSegments, cache);
+                    cache.populated = true;  // Publish AFTER sampling
+                }
+            }
+        } else {
+            // Caching disabled: compute the segments (as before); the lookup below finds no pixel data.
+            computeAllSegmentsForCell(seed, cellX, cellY);
         }
 
         // Lookup the value
@@ -3643,7 +3651,9 @@ public class DendrySampler implements Sampler {
         if (returnType == DendryReturnType.PIXEL_RIVER_LEGACY) {
             return evaluateRiverDistance(x, y);
         }
-        return 0;
+        // Same "no data" value as the cache-hit path above (documented: -1). This path used to return 0,
+        // so the first sample of an empty pixel in a cell differed from every later one.
+        return -1;
     }
 
     /**
