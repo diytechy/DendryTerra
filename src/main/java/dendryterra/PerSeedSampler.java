@@ -26,12 +26,16 @@ import java.util.function.Supplier;
  * (the caches only memoize).
  * <p>
  * The common case (one world, one seed) costs one volatile read and a long comparison per call.
+ * <p>
+ * <b>Invariant.</b> {@code last}, when non-null, is an entry the map holds. Every write to the map and to
+ * {@code last} happens under the map's lock, and eviction and release clear {@code last} when it names the
+ * dropped seed, so a dropped instance can never be republished to the fast path by a concurrent caller.
  */
 public final class PerSeedSampler implements Sampler {
     private final Supplier<DendrySampler> factory;
     private final int maxSeeds;
     private final LinkedHashMap<Long, DendrySampler> bySeed; // access order; guarded by itself
-    private volatile Entry last;
+    private volatile Entry last; // read lock-free; written only under bySeed's lock
 
     private record Entry(long seed, DendrySampler sampler) {}
 
@@ -45,7 +49,9 @@ public final class PerSeedSampler implements Sampler {
         this.bySeed = new LinkedHashMap<>(8, 0.75f, true) {
             @Override
             protected boolean removeEldestEntry(Map.Entry<Long, DendrySampler> eldest) {
-                return size() > PerSeedSampler.this.maxSeeds;
+                if(size() <= PerSeedSampler.this.maxSeeds) return false;
+                clearLastIf(eldest.getKey()); // runs inside put, so under the lock
+                return true;
             }
         };
     }
@@ -54,23 +60,27 @@ public final class PerSeedSampler implements Sampler {
     public DendrySampler forSeed(long seed) {
         Entry e = last;
         if(e != null && e.seed == seed) return e.sampler;
-        DendrySampler s;
         synchronized(bySeed) {
-            s = bySeed.get(seed);
+            DendrySampler s = bySeed.get(seed);
             if(s == null) {
                 s = factory.get();
                 bySeed.put(seed, s);
             }
+            last = new Entry(seed, s);
+            return s;
         }
-        last = new Entry(seed, s);
-        return s;
     }
 
     /** Drop the instance (and its caches) for {@code seed}, e.g. when the world using it unloads. */
     public void release(long seed) {
         synchronized(bySeed) {
             bySeed.remove(seed);
+            clearLastIf(seed);
         }
+    }
+
+    /** Drop the fast-path entry if it names {@code seed}; callers hold bySeed's lock. */
+    private void clearLastIf(long seed) {
         Entry e = last;
         if(e != null && e.seed == seed) last = null;
     }
