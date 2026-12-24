@@ -4922,16 +4922,19 @@ public class DendrySampler implements Sampler {
 
     /**
      * Apply distance, elevation, level, and distChange updates to a single block.
-     *   Inside river  (distU8 <= 127): lower wins independently for each parameter.
-     *   Outside river (distU8 >  127): overwrite ALL parameters atomically only if
-     *       the new distance is strictly closer than the existing distance.
+     *   River on river (both <= 127): lower wins independently for each parameter.
+     *   Otherwise: overwrite ALL parameters atomically only if the new distance is
+     *       strictly closer than the existing distance. River therefore always replaces
+     *       border: a border carries the elevation of its own river, so taking the minimum
+     *       with it gave a segment the water level of one further downstream (a hollow in
+     *       the river), and which segment was drawn first decided whether that happened.
      */
     private void applyBoxUpdate(BigChunk chunk, int bx, int by,
                                 int distU8, int elevU8,
                                 int levelNibble, int distChangeNibble) {
         int existingDist = chunk.getBlockDistance(bx, by);
 
-        if (distU8 <= 127) {
+        if (distU8 <= 127 && existingDist <= 127) {
             if (distU8 < existingDist)                             chunk.setBlockDistance(bx, by, distU8);
             if (elevU8 < chunk.getBlockElevation(bx, by))         chunk.setBlockElevation(bx, by, elevU8);
             if (levelNibble < chunk.getBlockLevelNibble(bx, by))  chunk.setBlockLevelNibble(bx, by, levelNibble);
